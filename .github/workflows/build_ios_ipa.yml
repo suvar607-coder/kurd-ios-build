@@ -42,14 +42,14 @@ on:
         default: false
         type: boolean
       mac_runner:
-        description: "GitHub macOS runner (macos-15-intel avoids the congested arm64 queue)"
+        description: "GitHub macOS runner (switch if one pool has internal server errors)"
         required: false
-        default: "macos-15-intel"
+        default: "macos-15"
         type: choice
         options:
-          - macos-15-intel
-          - macos-14
           - macos-15
+          - macos-14
+          - macos-15-intel
           - macos-latest
 
 permissions:
