@@ -1,0 +1,225 @@
+name: Build iOS IPA (Cloud Mac)
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode_release_tag:
+        description: "GitHub Release tag containing KurdUnityRP_iOS_Xcode.tar.gz.part_* (used when xcode_archive_url is empty)"
+        required: false
+        default: "xcode-v159"
+        type: string
+      xcode_archive_url:
+        description: "Optional direct HTTP/HTTPS URL to KurdUnityRP_iOS_Xcode.tar.gz (leave empty to use GitHub Release parts)"
+        required: false
+        default: ""
+        type: string
+      sign_mode:
+        description: "unsigned = Sideloadly/AltStore/TrollStore (no Apple cert needed); signed = requires APPLE_CERT_P12_BASE64 + APPLE_PROVISION_BASE64 secrets"
+        required: false
+        default: "unsigned"
+        type: choice
+        options:
+          - unsigned
+          - signed
+      export_method:
+        description: "Only used when sign_mode = signed"
+        required: false
+        default: "ad-hoc"
+        type: choice
+        options:
+          - ad-hoc
+          - development
+          - enterprise
+          - app-store-connect
+      output_release_tag:
+        description: "GitHub Release tag where built KurdUnityRP.ipa (or <1.8GB parts) will be uploaded"
+        required: false
+        default: "ipa-v159"
+        type: string
+      upload_artifact:
+        description: "Also upload as workflow artifact (set false on private repos if .ipa > 500MB free limit)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - name: Free runner disk space for large Unity iOS project
+        run: |
+          df -h /
+          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Devices/* ~/Library/Caches/* || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and extract KurdUnityRP_iOS_Xcode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_URL: ${{ inputs.xcode_archive_url }}
+          RELEASE_TAG: ${{ inputs.xcode_release_tag }}
+        run: |
+          mkdir -p work_src out
+          cd work_src
+          if [ -n "$ARCHIVE_URL" ]; then
+            echo "Downloading archive from URL..."
+            curl -fL --retry 3 -o archive.tar.gz "$ARCHIVE_URL"
+            tar -xzf archive.tar.gz
+            rm -f archive.tar.gz
+          else
+            echo "Downloading release assets from tag: $RELEASE_TAG"
+            gh release download "$RELEASE_TAG" -p "KurdUnityRP_iOS_Xcode.tar.gz*"
+            if [ -f KurdUnityRP_iOS_Xcode.tar.gz ]; then
+              tar -xzf KurdUnityRP_iOS_Xcode.tar.gz
+            else
+              cat KurdUnityRP_iOS_Xcode.tar.gz.part_* | tar -xzf -
+            fi
+            rm -f KurdUnityRP_iOS_Xcode.tar.gz*
+          fi
+          XCODE_DIR=$(find . -maxdepth 2 -name "Unity-iPhone.xcodeproj" -exec dirname {} \; | head -n 1)
+          if [ -z "$XCODE_DIR" ]; then
+            echo "ERROR: Unity-iPhone.xcodeproj not found after extraction!"
+            ls -la
+            exit 1
+          fi
+          echo "XCODE_DIR=$PWD/$XCODE_DIR" >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Build Unsigned .ipa (xcodebuild + Payload zip)
+        if: inputs.sign_mode == 'unsigned'
+        run: |
+          cd "$XCODE_DIR"
+          xcodebuild \
+            -project Unity-iPhone.xcodeproj \
+            -scheme "Unity-iPhone" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ./DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            build
+
+          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Built .app bundle not found!"
+            exit 1
+          fi
+          mkdir -p Payload
+          mv "$APP_PATH" Payload/
+          OUT_IPA="${GITHUB_WORKSPACE}/out/KurdUnityRP.ipa"
+          zip -r -y "$OUT_IPA" Payload
+          rm -rf Payload DerivedData "$XCODE_DIR"
+          ls -lh "$OUT_IPA"
+          df -h /
+
+      - name: Build Signed .ipa (Certificate + Provisioning Profile)
+        if: inputs.sign_mode == 'signed'
+        env:
+          P12_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
+          PROV_B64: ${{ secrets.APPLE_PROVISION_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          EXPORT_METHOD: ${{ inputs.export_method }}
+        run: |
+          if [ -z "$P12_B64" ] || [ -z "$PROV_B64" ] || [ -z "$TEAM_ID" ]; then
+            echo "ERROR: sign_mode=signed requires secrets APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD, APPLE_PROVISION_BASE64, APPLE_TEAM_ID."
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="temp_$(date +%s)"
+          echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          echo "$PROV_B64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          PROV_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision")")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROV_UUID.mobileprovision"
+
+          cd "$XCODE_DIR"
+          cat > ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>compileBitcode</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -project Unity-iPhone.xcodeproj \
+            -scheme "Unity-iPhone" \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath ./build/KurdUnityRP.xcarchive \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            archive
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath ./build/KurdUnityRP.xcarchive \
+            -exportPath ./build/ipa \
+            -exportOptionsPlist ExportOptions.plist
+
+          BUILT_IPA=$(find ./build/ipa -maxdepth 1 -name "*.ipa" | head -n 1)
+          OUT_IPA="${GITHUB_WORKSPACE}/out/KurdUnityRP.ipa"
+          mv "$BUILT_IPA" "$OUT_IPA"
+
+          rm -rf ./build "$XCODE_DIR" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision"
+          security delete-keychain "$KEYCHAIN_PATH" || true
+          ls -lh "$OUT_IPA"
+
+      - name: Upload .ipa to GitHub Release (${{ inputs.output_release_tag }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT_TAG: ${{ inputs.output_release_tag }}
+          SIGN_MODE: ${{ inputs.sign_mode }}
+        run: |
+          cd "${GITHUB_WORKSPACE}/out"
+          IPA_SIZE=$(stat -f%z KurdUnityRP.ipa)
+          echo "Built KurdUnityRP.ipa size: $IPA_SIZE bytes"
+
+          gh release delete "$OUT_TAG" --yes 2>/dev/null || true
+
+          if [ "$IPA_SIZE" -le 2000000000 ]; then
+            gh release create "$OUT_TAG" KurdUnityRP.ipa \
+              --title "KurdUnityRP iOS IPA ($OUT_TAG, $SIGN_MODE)" \
+              --notes "Built on GitHub Actions macOS ($SIGN_MODE). Download KurdUnityRP.ipa below."
+          else
+            echo "IPA exceeds GitHub Release 2GB single-asset cap -> splitting into 1.8GB parts..."
+            split -b 1800m -a 2 KurdUnityRP.ipa KurdUnityRP.ipa.part_
+            printf '@echo off\r\ncopy /b KurdUnityRP.ipa.part_* KurdUnityRP.ipa\r\necho Done! KurdUnityRP.ipa created.\r\npause\r\n' > join_ipa_windows.bat
+            gh release create "$OUT_TAG" KurdUnityRP.ipa.part_* join_ipa_windows.bat \
+              --title "KurdUnityRP iOS IPA ($OUT_TAG, $SIGN_MODE)" \
+              --notes "IPA is larger than 2GB so it was split into parts. Download all KurdUnityRP.ipa.part_* files and join_ipa_windows.bat into one folder and double-click join_ipa_windows.bat on Windows."
+          fi
+
+      - name: Optionally upload workflow artifact
+        if: inputs.upload_artifact == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: KurdUnityRP-ipa
+          path: out/KurdUnityRP.ipa
+          retention-days: 7

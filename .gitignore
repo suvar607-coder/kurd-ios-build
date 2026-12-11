@@ -1,0 +1,7 @@
+# Ignore multi-GB local archives/parts so git push stays fast and under GitHub's 100 MB limit.
+# Upload files inside release_parts/ to a GitHub Release (tag: xcode-v159) instead of git push!
+release_parts/
+*.tar.gz
+*.tar.gz.part_*
+*.ipa
+*.ipa.part_*
