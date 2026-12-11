@@ -102,6 +102,9 @@ jobs:
             ls -la
             exit 1
           fi
+          find "$PWD/$XCODE_DIR" -name "*.sh" -exec chmod +x {} +
+          chmod +x "$PWD/$XCODE_DIR"/usymtool* 2>/dev/null || true
+          [ -d "$PWD/$XCODE_DIR/Il2CppOutputProject/IL2CPP/build" ] && chmod -R +x "$PWD/$XCODE_DIR/Il2CppOutputProject/IL2CPP/build" || true
           echo "XCODE_DIR=$PWD/$XCODE_DIR" >> "$GITHUB_ENV"
           df -h /
 
