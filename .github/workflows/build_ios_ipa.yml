@@ -64,7 +64,9 @@ jobs:
       - name: Free runner disk space for large Unity iOS project
         run: |
           df -h /
-          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/dotnet /usr/local/Caskroom || true
+          sudo rm -rf /opt/hostedtoolcache/go /opt/hostedtoolcache/Ruby /opt/hostedtoolcache/node /Users/runner/.rustup /Users/runner/.cargo || true
+          xcrun simctl delete all || true
           sudo rm -rf ~/Library/Developer/CoreSimulator/Devices/* ~/Library/Caches/* || true
           df -h /
 
@@ -124,11 +126,14 @@ jobs:
             echo "ERROR: Built .app bundle not found!"
             exit 1
           fi
-          mkdir -p Payload
-          mv "$APP_PATH" Payload/
+          mkdir -p "${GITHUB_WORKSPACE}/out/Payload"
+          mv "$APP_PATH" "${GITHUB_WORKSPACE}/out/Payload/"
+          cd "${GITHUB_WORKSPACE}/out"
+          rm -rf "$XCODE_DIR" "${GITHUB_WORKSPACE}/work_src"
+          df -h /
           OUT_IPA="${GITHUB_WORKSPACE}/out/KurdUnityRP.ipa"
           zip -r -y "$OUT_IPA" Payload
-          rm -rf Payload DerivedData "$XCODE_DIR"
+          rm -rf Payload
           ls -lh "$OUT_IPA"
           df -h /
 
