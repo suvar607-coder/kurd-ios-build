@@ -42,14 +42,15 @@ on:
         default: false
         type: boolean
       mac_runner:
-        description: "GitHub macOS runner (switch if one pool has internal server errors)"
+        description: "GitHub macOS runner (switch if one pool is busy)"
         required: false
-        default: "macos-15"
+        default: "macos-26-intel"
         type: choice
         options:
-          - macos-15
-          - macos-14
+          - macos-26-intel
           - macos-15-intel
+          - macos-26
+          - macos-15
           - macos-latest
 
 permissions:
