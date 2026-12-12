@@ -6,7 +6,7 @@ on:
       xcode_release_tag:
         description: "GitHub Release tag containing KurdUnityRP_iOS_Xcode.tar.gz.part_* (used when xcode_archive_url is empty)"
         required: false
-        default: "xcode-v161"
+        default: "xcode-v162"
         type: string
       xcode_archive_url:
         description: "Optional direct HTTP/HTTPS URL to KurdUnityRP_iOS_Xcode.tar.gz (leave empty to use GitHub Release parts)"
@@ -34,7 +34,7 @@ on:
       output_release_tag:
         description: "GitHub Release tag where built KurdUnityRP.ipa (or <1.8GB parts) will be uploaded"
         required: false
-        default: "ipa-v161"
+        default: "ipa-v162"
         type: string
       upload_artifact:
         description: "Also upload as workflow artifact (set false on private repos if .ipa > 500MB free limit)"
