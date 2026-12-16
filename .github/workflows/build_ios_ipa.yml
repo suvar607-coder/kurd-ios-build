@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       xcode_release_tag:
-        description: "GitHub Release tag containing KurdUnityRP_iOS_Xcode.tar.gz.part_* (used when xcode_archive_url is empty)"
+        description: "GitHub Release tag containing KurdUnityRP_iOS_Xcode.tar.gz (or .part_*) (used when xcode_archive_url is empty)"
         required: false
-        default: "xcode-v162"
+        default: "xcode-v165-thin"
         type: string
       xcode_archive_url:
         description: "Optional direct HTTP/HTTPS URL to KurdUnityRP_iOS_Xcode.tar.gz (leave empty to use GitHub Release parts)"
@@ -14,27 +14,27 @@ on:
         default: ""
         type: string
       sign_mode:
-        description: "unsigned = Sideloadly/AltStore/TrollStore (no Apple cert needed); signed = requires APPLE_CERT_P12_BASE64 + APPLE_PROVISION_BASE64 secrets"
+        description: "signed = Option B Direct VPS Safari OTA (Ad-Hoc/Enterprise, needs APPLE_CERT_P12_BASE64 + APPLE_PROVISION_BASE64); unsigned = AltStore/Sideloadly/TrollStore"
         required: false
-        default: "unsigned"
+        default: "signed"
         type: choice
         options:
-          - unsigned
           - signed
+          - unsigned
       export_method:
-        description: "Only used when sign_mode = signed"
+        description: "Only used when sign_mode = signed (auto-switches to enterprise if profile has ProvisionsAllDevices=true)"
         required: false
         default: "ad-hoc"
         type: choice
         options:
           - ad-hoc
-          - development
           - enterprise
           - app-store-connect
+          - development
       output_release_tag:
         description: "GitHub Release tag where built KurdUnityRP.ipa (or <1.8GB parts) will be uploaded"
         required: false
-        default: "ipa-v162"
+        default: "ipa-v165-thin"
         type: string
       upload_artifact:
         description: "Also upload as workflow artifact (set false on private repos if .ipa > 500MB free limit)"
@@ -58,7 +58,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: ${{ inputs.mac_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.mac_runner || 'macos-26-intel' }}
     timeout-minutes: 120
 
     steps:
@@ -139,19 +139,26 @@ jobs:
           zip -r -y "$OUT_IPA" Payload
           rm -rf Payload
           ls -lh "$OUT_IPA"
+          IPA_BYTES=$(stat -f%z "$OUT_IPA")
+          IPA_MB=$(awk "BEGIN { printf \"%.2f\", $IPA_BYTES / 1048576 }")
+          echo "Thin Unsigned KurdUnityRP.ipa: ${IPA_MB} MB (${IPA_BYTES} bytes)"
+          if [ "$IPA_BYTES" -gt 62914560 ]; then
+            echo "::warning::KurdUnityRP.ipa is ${IPA_MB} MB (> 60 MB thin target)."
+          fi
           df -h /
 
-      - name: Build Signed .ipa (Certificate + Provisioning Profile)
+      - name: Build Signed .ipa (Option B - Ad-Hoc / Enterprise / App Store)
         if: inputs.sign_mode == 'signed'
         env:
           P12_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           P12_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
           PROV_B64: ${{ secrets.APPLE_PROVISION_BASE64 }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TEAM_ID_SECRET: ${{ secrets.APPLE_TEAM_ID }}
           EXPORT_METHOD: ${{ inputs.export_method }}
+          KURD_IOS_INCREASED_MEM_ENTITLEMENT: "1"
         run: |
-          if [ -z "$P12_B64" ] || [ -z "$PROV_B64" ] || [ -z "$TEAM_ID" ]; then
-            echo "ERROR: sign_mode=signed requires secrets APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD, APPLE_PROVISION_BASE64, APPLE_TEAM_ID."
+          if [ -z "$P12_B64" ] || [ -z "$PROV_B64" ]; then
+            echo "ERROR: sign_mode=signed requires secrets APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD, APPLE_PROVISION_BASE64 (APPLE_TEAM_ID optional — auto-detected from profile)."
             exit 1
           fi
 
@@ -167,34 +174,102 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH"
 
-          PROV_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision")")
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          PROV_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          PROV_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+          TEAM_ID="$TEAM_ID_SECRET"
+          if [ -z "$TEAM_ID" ]; then
+            TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/profile.plist" 2>/dev/null || true)
+          fi
+          if [ -z "$TEAM_ID" ]; then
+            echo "ERROR: Could not determine Apple Team ID from APPLE_TEAM_ID secret or provisioning profile."
+            exit 1
+          fi
+
+          APP_ID_FULL=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist" 2>/dev/null || true)
+          BUNDLE_ID="${APP_ID_FULL#*.}"
+          case "$BUNDLE_ID" in
+            ""|*\**) BUNDLE_ID="com.kurdunityrp.lossantos" ;;
+          esac
+
+          # Auto-detect Enterprise In-House provisioning profile if ProvisionsAllDevices=true
+          PROVISIONS_ALL=$(/usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "$RUNNER_TEMP/profile.plist" 2>/dev/null || echo "false")
+          EFFECTIVE_METHOD="$EXPORT_METHOD"
+          if [ "$PROVISIONS_ALL" = "true" ] && [ "$EFFECTIVE_METHOD" = "ad-hoc" ]; then
+            echo "Detected Enterprise In-House profile (ProvisionsAllDevices=true) -> switching export_method to enterprise"
+            EFFECTIVE_METHOD="enterprise"
+          fi
+
+          SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | head -n 1 | sed -n 's/.*"\(.*\)".*/\1/p')
+          echo "Signing with profile='$PROV_NAME' uuid='$PROV_UUID' team='$TEAM_ID' bundleId='$BUNDLE_ID' method='$EFFECTIVE_METHOD' identity='$SIGN_IDENTITY'"
+
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROV_UUID.mobileprovision"
 
           cd "$XCODE_DIR"
+
+          # Enable com.apple.developer.kernel.increased-memory-limit ONLY if the provisioning profile grants it
+          EXTRA_ENTITLEMENT_ARG=()
+          HAS_INC_MEM=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/profile.plist" 2>/dev/null || echo "false")
+          if [ "$KURD_IOS_INCREASED_MEM_ENTITLEMENT" = "1" ] && [ "$HAS_INC_MEM" = "true" ]; then
+            mkdir -p Unity-iPhone
+            cat > Unity-iPhone/KurdUnityRP.entitlements <<ENTEOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.developer.kernel.increased-memory-limit</key>
+            <true/>
+          </dict>
+          </plist>
+          ENTEOF
+            EXTRA_ENTITLEMENT_ARG=("CODE_SIGN_ENTITLEMENTS=Unity-iPhone/KurdUnityRP.entitlements")
+            echo "Enabled com.apple.developer.kernel.increased-memory-limit entitlement (granted by provisioning profile)."
+          else
+            echo "Skipping increased-memory-limit entitlement (not present in provisioning profile)."
+          fi
+
           cat > ExportOptions.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
             <key>method</key>
-            <string>${EXPORT_METHOD}</string>
+            <string>${EFFECTIVE_METHOD}</string>
             <key>teamID</key>
             <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PROV_NAME}</string>
+            </dict>
             <key>compileBitcode</key>
             <false/>
           </dict>
           </plist>
           EOF
 
-          xcodebuild \
-            -project Unity-iPhone.xcodeproj \
-            -scheme "Unity-iPhone" \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath ./build/KurdUnityRP.xcarchive \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
-            archive
+          ARCHIVE_ARGS=(
+            -project Unity-iPhone.xcodeproj
+            -scheme "Unity-iPhone"
+            -configuration Release
+            -sdk iphoneos
+            -archivePath ./build/KurdUnityRP.xcarchive
+            DEVELOPMENT_TEAM="$TEAM_ID"
+            CODE_SIGN_STYLE=Manual
+            PROVISIONING_PROFILE_SPECIFIER="$PROV_NAME"
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"
+          )
+          if [ -n "$SIGN_IDENTITY" ]; then
+            ARCHIVE_ARGS+=(CODE_SIGN_IDENTITY="$SIGN_IDENTITY")
+          fi
+          if [ ${#EXTRA_ENTITLEMENT_ARG[@]} -gt 0 ]; then
+            ARCHIVE_ARGS+=("${EXTRA_ENTITLEMENT_ARG[@]}")
+          fi
+
+          xcodebuild "${ARCHIVE_ARGS[@]}" archive
 
           xcodebuild \
             -exportArchive \
@@ -206,9 +281,15 @@ jobs:
           OUT_IPA="${GITHUB_WORKSPACE}/out/KurdUnityRP.ipa"
           mv "$BUILT_IPA" "$OUT_IPA"
 
-          rm -rf ./build "$XCODE_DIR" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision"
+          rm -rf ./build "$XCODE_DIR" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision" "$RUNNER_TEMP/profile.plist"
           security delete-keychain "$KEYCHAIN_PATH" || true
           ls -lh "$OUT_IPA"
+          IPA_BYTES=$(stat -f%z "$OUT_IPA")
+          IPA_MB=$(awk "BEGIN { printf \"%.2f\", $IPA_BYTES / 1048576 }")
+          echo "Thin Signed KurdUnityRP.ipa: ${IPA_MB} MB (${IPA_BYTES} bytes)"
+          if [ "$IPA_BYTES" -gt 62914560 ]; then
+            echo "::warning::KurdUnityRP.ipa is ${IPA_MB} MB (> 60 MB thin target)."
+          fi
 
       - name: Upload .ipa to GitHub Release (${{ inputs.output_release_tag }})
         env:
@@ -218,14 +299,15 @@ jobs:
         run: |
           cd "${GITHUB_WORKSPACE}/out"
           IPA_SIZE=$(stat -f%z KurdUnityRP.ipa)
-          echo "Built KurdUnityRP.ipa size: $IPA_SIZE bytes"
+          IPA_MB=$(awk "BEGIN { printf \"%.2f\", $IPA_SIZE / 1048576 }")
+          echo "Built KurdUnityRP.ipa size: ${IPA_MB} MB ($IPA_SIZE bytes)"
 
-          gh release delete "$OUT_TAG" --yes 2>/dev/null || true
+          if gh release view "$OUT_TAG" >/dev/null 2>&1; then echo "Choose a new output tag to preserve this release"; exit 1; fi
 
           if [ "$IPA_SIZE" -le 2000000000 ]; then
             gh release create "$OUT_TAG" KurdUnityRP.ipa \
-              --title "KurdUnityRP iOS IPA ($OUT_TAG, $SIGN_MODE)" \
-              --notes "Built on GitHub Actions macOS ($SIGN_MODE). Download KurdUnityRP.ipa below."
+              --title "KurdUnityRP iOS IPA ($OUT_TAG, $SIGN_MODE, ${IPA_MB} MB)" \
+              --notes "Built on GitHub Actions macOS ($SIGN_MODE, ${IPA_MB} MB). Download KurdUnityRP.ipa below."
           else
             echo "IPA exceeds GitHub Release 2GB single-asset cap -> splitting into 1.8GB parts..."
             split -b 1800m -a 2 KurdUnityRP.ipa KurdUnityRP.ipa.part_
